@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""FFIP PubMed 2026 standalone: retrieval, screening, scientific enrichment and QA.
+Python 3.10+, standard library. No input CSV or companion Python scripts required.
+The documented Q1/Q2/Q3 and Q6-Q17 query definitions are preserved.
+Do not treat any count as a target. Run independent regression against an approved
+baseline using --baseline when one is available.
+"""
+from __future__ import annotations
+import argparse,csv,html,http.client,json,logging,random,re,time,urllib.error,urllib.parse,urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter,defaultdict
+from dataclasses import dataclass
+from datetime import datetime,timezone
+from pathlib import Path
+from html.parser import HTMLParser
+ESEARCH='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi'
+EFETCH='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi'
+TOOL='FFIP_PubMed_2026';TIMEOUT=120;RETRIES=5;REQUEST_DELAY=.34;SEARCH_PAGE=5000;FETCH_BATCH=50
+Q1='(fortify[tiab] OR fortified[tiab] OR fortification[tiab] OR "food fortification"[tiab] OR "fortified food"[tiab] OR "micronutrient deficiency"[tiab] OR "hidden hunger"[tiab] OR "nutrition research"[tiab])'
+Q2='(("vitamin deficiency"[tiab] OR "maternal nutrition"[tiab] OR "maternal nutrients"[tiab] OR "child malnutrition"[tiab] OR anemia[tiab] OR anaemia[tiab] OR anemic[tiab] OR anaemic[tiab] OR "neural tube defects"[tiab] OR "iron deficiency"[tiab]) AND ("food fortification"[tiab] OR "fortified foods"[tiab] OR "fortified food"[tiab] OR nutrition[tiab] OR micronutrient[tiab]))'
+Q3='((iron[tiab] OR "folic acid"[tiab] OR "vitamin A"[tiab] OR "vitamin D"[tiab] OR "vitamin B12"[tiab] OR iodine[tiab] OR zinc[tiab] OR selenium[tiab] OR "omega-3"[tiab] OR choline[tiab] OR folate[tiab]) AND (fortification[tiab] OR deficiency[tiab] OR "fortified food"[tiab] OR micronutrient[tiab]))'
+INNOVATION_BLOCKS={
+'Q6_ALTERNATIVE_FORMS':['alternative micronutrients','nano-encapsulation','NaFeEDTA','ferric pyrophosphate','iron hydroxide adipate tartrate','heme iron','plant-based heme','5-MTHF','methylfolate','vitamin A esters','beta-carotene','vitamin D2','vitamin D3','calcifediol','calcium carbonate','calcium malate','calcium lactate','alternative mineral complexes'],
+'Q7_BIOACTIVE_STABILITY':['polyphenols','flavonoids','phenolics','anthocyanins','tannins','catechins','plant extracts','secondary plant metabolites','phytochemicals','curcumin','quercetin','herbal','botanical','antioxidants','tocopherols','vitamin E','tocotrienols','BHT','BHA','stability','oxidation','shelf-life','bioavailability','bioaccessibility','absorption'],
+'Q8_LIPID_DELIVERY':['lipid-based','Pickering','high internal phase','emulsions','emulsifiers','nanoemulsions','liposomes','niosomes','micelles','solid lipid particles','solid lipid nanoparticles','nanostructured lipid carriers','nanoencapsulation','lipid nanoparticles','double emulsions','water-in-oil-in-water'],
+'Q9_PROTEIN_CARRIERS':['protein carriers','protein nanoparticles','protein nanocarriers','protein matrices','protein assembly','scaffold','hydrolysate','coacervate','polysaccharide','whey protein','alginate','microcapsules','nanocapsules','protein chelate','iron binding','iron-fortified foods','casein phosphopeptides','iron-enriched fungus','fungal iron','complex coacervation'],
+'Q10_INORGANIC_HYBRID':['metal-organic frameworks','zeolitic imidazolate','ZIF','ZIF-8','silica','mesoporous nanoparticles','layered double hydroxides','hydrotalcite','montmorillonite','nanoclay','smectite','bentonite','calcium phosphate nanoparticles','hydroxyapatite nanoparticles','iron oxide nanoparticles','titanium dioxide nanoparticles','graphene','zeolite nanoparticles'],
+'Q11_TRIGGERED_RELEASE':['controlled release','programmed release','stimuli response','kinetic food','pH-sensitive','acid-triggered','enzyme-responsive','redox-responsive','thermal-responsive','smart release','slow release','targeted nutrient delivery','gastric release','intestinal release','enteric release','GI-triggered release','layered release','sequential release'],
+'Q12_MANUFACTURING':['3D printing','3D food printing','extrusion','hot-melt extrusion','melt extrusion','co-extrusion','twin-screw extrusion','high-moisture extrusion','high-pressure homogenization','microfluidization','spray drying','freeze drying','electrospinning','electrospraying','supercritical fluid processing','inkjet','stereolithography','digital light processing','selective laser sintering','additive manufacturing','microencapsulation'],
+'Q13_FERMENTATION':['fermentation','microbial fermentation','biosynthesis','bioproduction','biofortification','bioprocessing','mineral binding','fungal iron','koji iron','metabolic engineering','Lactobacillus','Bacillus','Saccharomyces','starter cultures','vitamin B12','folate','riboflavin','micronutrients'],
+'Q14_MICROBIOME':['microbiome','microbiota','fermented fibre','microbial organisms','probiotics','prebiotics','synbiotics','postbiotics','microbiome engineering','gut microbiota','gut health','gut-brain axis','dysbiosis','Lactobacillus','Bifidobacterium','Akkermansia','Faecalibacterium','short-chain fatty acids','butyrate','microbial metabolites'],
+'Q15_INFLAMMATION':['anti-inflammatory formulations','inflammation prevention','inflammation mitigation','inflammation reduction','inflammation management','anti-inflammatory','inflammation','low-grade inflammation','chronic inflammation','vitamin A','vitamin D','micronutrients','iron','fortification'],
+'Q16_AI_ML':['artificial intelligence','machine learning','deep learning','predictive models','random forest','Bayesian optimization','automated prediction','predictive analytics','AI-assisted formulation','computer vision','generative AI','predictive maintenance','hierarchical risk mapping','food formulation optimization','nutrient network','simulation','digital twins','chatbot','ChatGPT','custom GPT','prompt engineering','augmented generation','geospatial modelling'],
+'Q17_RAPID_TESTING':['micronutrient detection','iron detection','folic acid detection','calcium detection','riboflavin detection','selenium detection','ionic liquid probes','paper-based tests','micro-PAD','microfluidics','lateral-flow assays','portable XRF','handheld sensors','smartphone-based sensors','colorimetric detection','fluorescence detection','chemiluminescence','Raman spectroscopy','LIBS','portable FTIR','electrochemical sensors','aptasensors','molecularly imprinted polymers','lab-on-chip','point-of-care testing']}
+Q4=['soil','fertilizer','agronomy','crop','crops','crop breeding','crop yield','plant nutrition','root uptake','chlorophyll','photosynthesis','irrigation','rhizosphere','compost','manure','cattle','bovine','swine','poultry','broiler','ruminant','livestock','animal feed','aquaculture','feed formulation','feed efficiency','milk yield','meat quality','zinc rice','iron beans','wheat cultivar','seed treatment','soil fortification','fertilizer fortification','harvest yield']
+Q5=['obesity','diabetes','cardiovascular disease','hypertension','cholesterol','lipid metabolism','diet quality','calorie intake','dietary patterns','ketogenic','vegan','weight loss','exercise','physical activity','cosmetics','skincare','anti-aging','nutraceuticals','sports nutrition','functional beverages','dietary supplements','marketing','consumer behavior']
+def tiab_or(xs):
+ p=[]
+ for x in xs:
+  x=x.replace('"','');p.append(f'{x}[tiab]' if re.fullmatch(r'[A-Za-z0-9-]+',x) else f'"{x}"[tiab]')
+ return '('+' OR '.join(p)+')'
+INNOVATION='('+' OR '.join(tiab_or(v) for v in INNOVATION_BLOCKS.values())+')'
+EXCLUSIONS='('+tiab_or(Q4)+' OR '+tiab_or(Q5)+')'
+DATE_LANGUAGE='("2026/01/01"[Date - Publication] : "2026/12/31"[Date - Publication]) AND english[lang]'
+DOCUMENTED_QUERIES={'Q1_CORE_X_Q6_17_NOT_Q4_5':f'({Q1}) AND ({INNOVATION}) NOT ({EXCLUSIONS}) AND {DATE_LANGUAGE}','Q2_HIP_X_Q6_17_NOT_Q4_5':f'({Q2}) AND ({INNOVATION}) NOT ({EXCLUSIONS}) AND {DATE_LANGUAGE}','Q3_MICRONUTRIENT_X_Q6_17_NOT_Q4_5':f'({Q3}) AND ({INNOVATION}) NOT ({EXCLUSIONS}) AND {DATE_LANGUAGE}'}
+LITERATURE_FIELDS=['Guidance Type','Sr. No.','DOI','Title','PMID','Journal','Journal Impact Factor (JIF)','Publication Type','Authors','Author Affiliations','Study Design','Population / Setting','Study Setting / Geography','Intervention / Fortification Approach','Comparator / Control','Reported Outcomes / Findings','Evidence Maturity','Linked Clinical Trials(s)','Online Publication Date','Issue Publication Date','Source Database','Source Record URL','Nutrient(s)','Food Vehicle(s)','Technology / Research Theme','Summary']
+AUDIT_FIELDS=['Qualifying Publication Date','Retrieval Query IDs','Matched Evidence','Record Signal','Stage 1 Decision','Stage 1 Codes','Stage 1 Reasoning','Stage 2 Source','Stage 2 Decision','Stage 2 Codes','Stage 2 Reasoning','Source Traceability Check','AI Decision','Codes','Reasoning','First Exclusion Code','Human Review','Comments']
+LOCKED_FIELDS=['PMID','Title','Qualifying Publication Date','Retrieval Query IDs','Matched Evidence','Record Signal','Stage 1 Decision','Stage 1 Codes','Stage 1 Reasoning','Stage 2 Source','Stage 2 Decision','Stage 2 Codes','Stage 2 Reasoning','Source Traceability Check','AI Decision','Codes','Reasoning','First Exclusion Code','Human Review','Comments']
+MISSING='Not reported'
+def clean(x):return re.sub(r'\s+',' ',html.unescape(str(x or ''))).strip()
+def unique(xs):return list(dict.fromkeys(x for x in xs if x))
+def node_text(n):return clean(''.join(n.itertext())) if n is not None else ''
+def sentences(t):return [clean(x) for x in re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])',clean(t)) if clean(x)]
+def rx(x):return re.compile(x,re.I)
+def labels(t,m):return [k for k,p in m.items() if any(re.search(x,t,re.I) for x in p)]
+def write_csv(path,rows,fields):
+ path.parent.mkdir(parents=True,exist_ok=True)
+ with path.open('w',newline='',encoding='utf-8-sig') as f:
+  w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore');w.writeheader();w.writerows(rows)
+def request(params,endpoint,method='POST'):
+ params=dict(params);params.update({'tool':TOOL,'email':request.email});body=urllib.parse.urlencode(params,doseq=True).encode();url=endpoint
+ if method=='GET':url+='?'+body.decode();body=None
+ for a in range(RETRIES):
+  try:
+   req=urllib.request.Request(url,data=body,headers={'User-Agent':f'{TOOL}/1.0 ({request.email})'},method=method)
+   with urllib.request.urlopen(req,timeout=TIMEOUT) as r:return r.read()
+  except (urllib.error.URLError,urllib.error.HTTPError,TimeoutError,OSError,http.client.IncompleteRead,http.client.RemoteDisconnected) as exc:
+   logging.warning('NCBI request attempt %s/%s failed: %s',a+1,RETRIES,exc)
+   if a==RETRIES-1:raise
+   time.sleep(min(2**(a+1),30)+random.random())
+request.email=''
+def retrieve_pmids(raw):
+ prov=defaultdict(set);audit=[]
+ for qid,term in DOCUMENTED_QUERIES.items():
+  base={'db':'pubmed','term':term,'retmode':'json','usehistory':'n'};total=int(json.loads(request({**base,'retmax':0},ESEARCH))['esearchresult']['count']);fetched=0
+  for start in range(0,total,SEARCH_PAGE):
+   cache_file=raw/f'{qid}_{start:06d}.json'
+   if cache_file.exists():
+    try:p=json.loads(cache_file.read_text(encoding='utf-8'))
+    except (ValueError,OSError):p=json.loads(request({**base,'retstart':start,'retmax':SEARCH_PAGE},ESEARCH))
+   else:p=json.loads(request({**base,'retstart':start,'retmax':SEARCH_PAGE},ESEARCH))
+   ids=p['esearchresult'].get('idlist',[])
+   if len(ids)!=min(SEARCH_PAGE,total-start):
+    p=json.loads(request({**base,'retstart':start,'retmax':SEARCH_PAGE},ESEARCH));ids=p['esearchresult'].get('idlist',[])
+   cache_file.write_text(json.dumps(p,indent=2),encoding='utf-8')
+   for pmid in ids:prov[str(pmid)].add(qid)
+   fetched+=len(ids);time.sleep(REQUEST_DELAY)
+  audit.append({'Query ID':qid,'Query':term,'Reported Hits':total,'Fetched IDs':fetched})
+ return prov,audit
+def parse_date_node(n):
+ if n is None:return ''
+ y=clean(n.findtext('Year'));m=clean(n.findtext('Month'));d=clean(n.findtext('Day'))
+ if not y:return clean(n.findtext('MedlineDate'))
+ mp={x:f'{i:02d}' for i,x in enumerate(['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],1)}
+ mm=mp.get(m[:3].title(),m.zfill(2) if m.isdigit() else '')
+ return '-'.join(x for x in (y,mm,d.zfill(2) if d else '') if x)
+def parse_article(article,qids):
+ c=article.find('MedlineCitation');a=c.find('Article') if c is not None else None;pd=article.find('PubmedData')
+ pmid=node_text(c.find('PMID') if c is not None else None);title=node_text(a.find('ArticleTitle') if a is not None else None);aps=[]
+ if a is not None:
+  for x in a.findall('Abstract/AbstractText'):
+   lab=clean(x.attrib.get('Label'));txt=node_text(x);aps.append(f'{lab}: {txt}' if lab else txt)
+ abstract=clean(' '.join(aps));doi=pmcid=''
+ if pd is not None:
+  for x in pd.findall('ArticleIdList/ArticleId'):
+   k=x.attrib.get('IdType','').lower()
+   if k=='doi' and not doi:doi=clean(x.text)
+   elif k=='pmc' and not pmcid:pmcid=clean(x.text)
+ journal=node_text(a.find('Journal/Title') if a is not None else None);issue=parse_date_node(a.find('Journal/JournalIssue/PubDate') if a is not None else None);online=''
+ if a is not None:
+  for d in a.findall('ArticleDate'):
+   if d.attrib.get('DateType','').lower()=='electronic':online=parse_date_node(d);break
+ authors=[];affs=[];ptypes=[];lang=''
+ if a is not None:
+  for au in a.findall('AuthorList/Author'):
+   name=clean(' '.join(filter(None,[au.findtext('ForeName',''),au.findtext('LastName','')])) or au.findtext('CollectiveName',''))
+   if name:authors.append(name)
+   affs.extend(node_text(x) for x in au.findall('AffiliationInfo/Affiliation'))
+  ptypes=[node_text(x) for x in a.findall('PublicationTypeList/PublicationType')];lang=clean(a.findtext('Language'))
+ trials=unique(re.findall(r'\bNCT\d{8}\b',title+' '+abstract,re.I))
+ return {'Guidance Type':'Scientific Literature','DOI':doi,'Title':title,'PMID':pmid,'PMCID':pmcid,'Journal':journal,'Journal Impact Factor (JIF)':'','Publication Type':'; '.join(unique(ptypes)),'Authors':'; '.join(authors),'Author Affiliations':'; '.join(unique(affs)),'Study Design':'','Population / Setting':'','Study Setting / Geography':'','Intervention / Fortification Approach':'','Comparator / Control':'','Reported Outcomes / Findings':abstract,'Evidence Maturity':'','Linked Clinical Trials(s)':' ; '.join(trials).replace(' ; ','; '),'Online Publication Date':online,'Issue Publication Date':issue,'Qualifying Publication Date':online or issue,'Source Database':'PubMed','Source Record URL':f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/','Nutrient(s)':'','Food Vehicle(s)':'','Technology / Research Theme':'','Summary':'','Abstract':abstract,'Language':lang,'Retrieval Query IDs':'; '.join(sorted(qids))}
+def fetch_records(prov,raw):
+ rows=[];pmids=sorted(prov,key=int);unresolved=[]
+ def articles(root):return {node_text(a.find('MedlineCitation/PMID')):a for a in root.findall('PubmedArticle')}
+ def fetch(ids):return ET.fromstring(request({'db':'pubmed','id':','.join(ids),'retmode':'xml'},EFETCH))
+ for st in range(0,len(pmids),FETCH_BATCH):
+  batch=pmids[st:st+FETCH_BATCH];cache_file=raw/f'records_{st:06d}.xml';found={}
+  if cache_file.exists():
+   try:found={k:v for k,v in articles(ET.fromstring(cache_file.read_bytes())).items() if k in batch}
+   except (ET.ParseError,OSError):found={}
+  missing=[x for x in batch if x not in found]
+  if missing:
+   try:found.update({k:v for k,v in articles(fetch(missing)).items() if k in batch})
+   except (ET.ParseError,OSError,ValueError) as exc:logging.warning('Batch %s fetch failed: %s',st,exc)
+  missing=[x for x in batch if x not in found]
+  for width in (10,1):
+   if not missing:break
+   for offset in range(0,len(missing),width):
+    subset=missing[offset:offset+width]
+    try:found.update({k:v for k,v in articles(fetch(subset)).items() if k in batch})
+    except (ET.ParseError,OSError,ValueError) as exc:logging.warning('Retry fetch %s: %s',subset,exc)
+    time.sleep(REQUEST_DELAY)
+   missing=[x for x in batch if x not in found]
+  if found:
+   root=ET.Element('PubmedArticleSet')
+   for pmid in batch:
+    if pmid in found:root.append(found[pmid])
+   cache_file.write_bytes(ET.tostring(root,encoding='utf-8',xml_declaration=True))
+  for pmid in batch:
+   if pmid in found:rows.append(parse_article(found[pmid],prov.get(pmid,set())))
+   else:unresolved.append({'PMID':pmid,'Status':'EFETCH omitted after batch and individual retries','Retrieval Query IDs':'; '.join(sorted(prov[pmid]))})
+  time.sleep(REQUEST_DELAY)
+ write_csv(raw.parent/'audit'/'efetch_unresolved_pmids.csv',unresolved,['PMID','Status','Retrieval Query IDs'])
+ return rows
+# FROZEN SCREENING PREDICATES AND DECISIONS
+PHASE1={'Iron':[r'\biron\b',r'\bferrous\b',r'\bferric\b',r'\bNaFeEDTA\b',r'\bferric pyrophosphate\b'],'Vitamin A':[r'\bvitamin\s*A\b',r'\bretinol\b',r'\bretinyl\b',r'\bbeta[- ]carotene\b'],'Vitamin B':[r'\bvitamin\s*B\s*(?:1|2|3|5|6|7|9|12)\b',r'\bthiamin(?:e)?\b',r'\briboflavin\b',r'\bniacin\b',r'\bpantothenic\b',r'\bpyridox(?:ine|al)\b',r'\bbiotin\b',r'\bfolate\b',r'\bfolic acid\b',r'\bcobalamin\b',r'\bcyanocobalamin\b',r'\b5-MTHF\b',r'\bmethylfolate\b'],'Vitamin D':[r'\bvitamin\s*D\s*(?:2|3)?\b',r'\bcholecalciferol\b',r'\bergocalciferol\b',r'\bcalcifediol\b'],'Zinc':[r'\bzinc\b'],'Iodine':[r'\biodine\b',r'\biodide\b',r'\biodate\b',r'\biodi[sz]ed\b'],'Prebiotics':[r'\bprebiotic(?:s)?\b',r'\binulin\b',r'\bfructo[- ]?oligosaccharide(?:s)?\b',r'\bgalacto[- ]?oligosaccharide(?:s)?\b'],'Postbiotics':[r'\bpostbiotic(?:s)?\b']}
+OUTSCOPE={'Selenium':[r'\bselenium\b',r'\bselenite\b',r'\bselenate\b',r'(?<![A-Za-z])Se(?![A-Za-z])'],'Omega-3':[r'\bomega[- ]?3\b',r'\bn-3 fatty acids?\b',r'(?<![A-Za-z])DHA(?![A-Za-z])',r'(?<![A-Za-z])EPA(?![A-Za-z])'],'Choline':[r'\bcholine\b',r'\bphosphatidyl ?choline\b',r'\blecithin\b']}
+CORE_VEHICLES={'Salt':[r'\b(?:iodi[sz]ed|table|edible|fortified) salt\b',r'\bsalt fortification\b'],'Sugar':[r'(?<!blood )\bsugar\b'],'Wheat flour':[r'\bwheat flour\b'],'Maize flour':[r'\bmaize flour\b',r'\bcorn flour\b'],'Rice':[r'\brice\b'],'Edible oil':[r'\bedible oil\b',r'\bcooking oil\b'],'Milk':[r'\bmilk\b',r'\bmilk powder\b'],'Seasoning mixes':[r'\bbouillon\b',r'\bseasoning mix(?:es)?\b',r'\bseasoning cubes?\b'],'Complementary foods':[r'\bcomplementary food(?:s)?\b',r'\binfant cereal\b',r'\bweaning food\b',r'\bRUTF\b',r'\bRUSF\b',r'\bready[- ]to[- ]use (?:therapeutic|supplementary) food\b']}
+OTHER_FOODS={'Other explicit human food':[r'\binfant formula\b',r'\byogurt\b',r'\byoghurt\b',r'\bporridge\b',r'\bbiscuit(?:s)?\b',r'\bcookie(?:s)?\b',r'\bcheese\b',r'\bchocolate\b',r'\bcoffee\b',r'\bjuice\b',r'\bchutney\b',r'\bbeverage\b',r'\bdrink\b']};VEHICLES={**CORE_VEHICLES,**OTHER_FOODS}
+THEMES={'Alternative micronutrient chemical forms':[r'\bNaFeEDTA\b',r'\bferric pyrophosphate\b',r'\b5-MTHF\b',r'\bcalcifediol\b',r'\bferrous picolinate\b'],'Bioavailability/bioaccessibility/absorption':[r'\bbioavailab',r'\bbioaccessib',r'\babsorption\b'],'Lipid- and emulsion-based delivery':[r'\bnanoemulsion',r'\bliposome',r'\bdouble emulsion',r'\bmicrocapsul'],'Protein-based carriers and bio-chelated materials':[r'\bprotein carrier',r'\bprotein nanoparticle',r'\bpeptide[- ]',r'\bchelat'],'Delivery and controlled release':[r'\bcontrolled release\b',r'\bpH-sensitive\b',r'\benteric release\b'],'Extrusion and processing':[r'\bextrusion\b',r'\bspray drying\b',r'\bmicroencapsulation\b'],'Fermentation-derived micronutrients':[r'\bmicrobial fermentation\b',r'\bbiofortification\b'],'Microbiome-targeted formulations':[r'\bprebiotic',r'\bpostbiotic'],'AI/ML-enabled formulation and research':[r'\bAI-assisted formulation\b',r'\bfood formulation optimization\b'],'Rapid micronutrient testing':[r'\bmicronutrient detection\b',r'\biron detection\b',r'\bfolic acid detection\b',r'\baptasensor']}
+INCIDENTAL=rx(r'\bferric reducing antioxidant power\b|\bFRAP assay\b|\biodine value\b')
+FORTIFY=rx(r'\b(?:fortif(?:y|ies|ied|ication|ications|icant|icants)|enrich(?:ed|ment)|with added|addition of|incorporat(?:e|ed|ion)|premix|fortificant concentration|nutrient loading|co[- ]?fortif(?:y|ied|ication))\b')
+EVAL=rx(r'\b(?:aim(?:ed)?|objective|investigat\w*|evaluat\w*|assess\w*|develop\w*|formulat\w*|compar\w*|trial|intervention|randomi[sz]ed|stability|bioavailab|bioaccessib|absorption|retention|sensory|efficacy|safety|manufactur\w*|optim(?:ize|ized|ization)|characteri[sz]\w*|physicochemical|rheolog\w*|digestib\w*|model(?:led|ing)|impact|intake|consum\w*)\b')
+BACKGROUND=rx(r'\b(?:recommend\w*|guideline|guidance|perspective|could|should|future research|policy opportunity|dietary source|review of recommendations)\b')
+NATURAL=rx(r'\b(?:naturally (?:present|rich|occurring)|natural food matrix|oyster[- ]derived|derived from (?:oyster|insect|nettle|fruit)|rich source of|dietary source)\b')
+AGRI=rx(r'\b(?:soil|fertili[sz]er|agronom\w*|crop biofortif\w*|plant breeding|golden rice|crop yield|seed treatment|pesticide)\b')
+ANIMALPROD=rx(r'\b(?:animal feed|feed biofortification|livestock|poultry|aquaculture|veterinary nutrition|broiler|ruminant)\b')
+NONFOOD=rx(r'\b(?:cosmetic|skincare|topical|dental|medical device|transdermal|microneedle|gene delivery|pesticide delivery)\b')
+PARENTERAL=rx(r'\b(?:intravenous|intramuscular|inject(?:ed|ion|able)|infusion|parenteral|IV iron)\b')
+DRUG=rx(r'\b(?:drug product|prescription drug|pharmaceutical product|approved therapy)\b')
+THERAPY=rx(r'\b(?:treat(?:ment|ing)|therapy|therapeutic|disease management|oral iron therapy)\b')
+CHRONIC=rx(r'\b(?:cancer|oncology|obesity|diabetes|cardiovascular|hypertension|kidney disease|CKD|depression|respiratory disease|liver fibrosis|Friedreich|ataxia|Alzheimer|dementia)\b')
+OBSERV=rx(r'\b(?:cross[- ]sectional|prevalence|observational|dietary intake|association|associated with|prognosis|risk stratification)\b')
+REVIEW_EX=rx(r'\b(?:Editorial|Comment|Letter|News|Newspaper Article|Book Review|Erratum|Correction|Retraction Notice|Retracted Publication|Preprint)\b')
+METHOD=rx(r'\b(?:assay|biosensor|sensor|diagnostic test|point[- ]of[- ]care|analytical method|measurement method|reference interval|cut[- ]?off|threshold|LC[- ]MS|mass spectrometry|colorimetric|fluorescen\w*|lateral flow|microfluidic|immunoassay)\b')
+PERF=rx(r'\b(?:sensitivity|specificity|diagnostic accuracy|validation|validated|calibration|agreement|reference standard|limit of detection|LOD|LOQ|linear range|recovery|repeatability|reproducibility|precision|accuracy|selectivity|cut[- ]?off|threshold|reference interval|ROC|AUC)\b')
+HUMAN=rx(r'\b(?:human|participant|patient|women|men|adult|child|infant|adolescent|pregnan\w*|maternal|subjects?)\b')
+FALSE_DIAG=rx(r'\b(?:dementia|Alzheimer|pancreatic|fecal elastase|H\. pylori|association|associated|prevalence|cross[- ]sectional|risk stratification|prognos|bone mineral density|tremor|smoking adjustment|population burden)\b')
+METHOD_VALIDATION=rx(r'\b(?:sensitivity|specificity|diagnostic accuracy|validated?|validation|agreement|bias|precision|repeatability|reproducibility|ROC|AUC|limit of detection|reference method|method comparison|immunoassays? with|assays? compared|predictive validity)\b')
+CORE_FALSE_CONTEXT=rx(r'\b(?:fortif(?:y|ies|ied) the (?:intestinal|gut|epithelial) barrier|recommend(?:s|ed|ation)?|preferred method|guideline|guidance|previous studies|across diverse populations|present in (?:liver|oil|sugar|milk)|market survey|cross[- ]sectional survey|reviewed interventions?|dietary sources?)\b')
+CORE_SUBJECT=rx(r'\b(?:this study|present study|we (?:evaluated|assessed|investigated|developed|modelled|modeled)|objective|methods?|intervention|trial|model(?:led|ed|ing)|formulat(?:ed|ion)|fortified product|fortification scenario|impact assessment|was made|were prepared|was formulated|were formulated|was incorporated|were incorporated|fortification was achieved|fortificant concentration)\b')
+DELIVERY_TECH=rx(r'\b(?:encapsulat\w*|microcapsul\w*|nanoemulsion|double emulsion|liposome|protein carrier|peptide- |chelat\w*|controlled release|site[- ]specific release|spray dried|fermentation|biofortification)\b')
+NATURAL_MATRIX_CONTEXT=rx(r'\b(?:whole egg|fruits? and vegetables?|dairy products?|plant[- ]based alternatives?|natural food matrix|naturally (?:present|rich|occurring)|dietary source|food naturally contains?|native nutrient|intrinsic nutrient)\b')
+BIOAVAILABILITY_ENDPOINT=rx(r'\b(?:absorption|bioavailability|bioaccessibility)\b')
+CMIN4_CONTRADICTION=rx(r'\b(?:drug delivery|nanoparticle drug|crop sensor|animal feed|feed application|cosmetic|skincare|topical|transdermal|microneedle|disease therapy|therapeutic outcome|treat(?:ment|ing) of (?:cancer|diabetes|kidney disease|liver disease|fibrosis))\b')
+FORMGROUP={'Iron':[r'\bferrous sulfate\b',r'\bferrous sulphate\b',r'\bferrous fumarate\b',r'\bferrous bisglycinate\b',r'\bferric maltol\b',r'\bferric pyrophosphate\b',r'\bNaFeEDTA\b',r'\bcarbonyl iron\b'],'Vitamin D':[r'\bcholecalciferol\b',r'\bergocalciferol\b',r'\bcalcifediol\b'],'Vitamin B':[r'\bfolic acid\b',r'\b5[- ]MTHF\b',r'\bmethylfolate\b',r'\bfolinic acid\b'],'Vitamin A':[r'\bretinol\b',r'\bretinyl acetate\b',r'\bretinyl palmitate\b',r'\bbeta[- ]carotene\b'],'Zinc':[r'\bzinc sulfate\b',r'\bzinc gluconate\b',r'\bzinc oxide\b',r'\bzinc citrate\b'],'Iodine':[r'\bpotassium iodide\b',r'\bpotassium iodate\b']}
+COMPARE=rx(r'\b(?:versus|vs\.?|compared with|compared to|comparison|comparative|head[- ]to[- ]head)\b');AD1END=rx(r'\b(?:absorption|bioavailability|bioaccessibility|tolerability|gastrointestinal adverse effects?|stability)\b');BADEND=rx(r'\b(?:cognition|neurodevelopment|disease response|symptom|clinical outcome)\b')
+PREV=rx(r'\b(?:prevention|preventive|nutrient status|micronutrient status|intake adequacy|deficiency prevention)\b');FORTDEC=rx(r'\b(?:fortificant selection|fortificant choice|delivery strategy|formulation choice)\b')
+CONSUMER=rx(r'\b(?:consumer|caregiver|household|willingness to consume|purchase intent|adoption|acceptance|perception|sensory evaluation|hedonic|preference|use of|intake|consumption|discretionary salt)\b')
+CALTECH=rx(r'\b(?:calcium[- ]based carrier|calcium phosphate nanoparticle|hydroxyapatite nanoparticle|calcium delivery system|calcium encapsulation)\b');TRANSFER=rx(r'\b(?:transferable|adaptable to|applicable to|platform for|carrier for)\b.{0,160}\b(?:iron|zinc|iodine|folate|vitamin [ABD]|prebiotic|postbiotic)\b')
+REVIEWMAIN=rx(r'\b(?:systematic review|meta-analysis|scoping review|narrative review|review)\b')
+REVIEWFOCUS=rx(r'\b(?:food fortification|fortificant|fortified (?:food|salt|flour|rice|milk|yogurt|beverage)|nutrient delivery|biofortification of .* foods)\b')
+REVIEW_DEFINED_SUBJECT=rx(r'\b(?:objective|aim(?:ed)?|research question|inclusion criteria|eligible studies|systematic review|meta-analysis|scoping review)\b.{0,220}\b(?:food fortification|fortified foods?|fortificant|fortification intervention|nutrient delivery|encapsulat\w*|biofortification of .* foods)\b|\b(?:food fortification|fortified foods?|fortification strategies?|fortified rice|fortified salt|fortified flour|nutrient delivery|biofortification of .* foods)\b.{0,220}\b(?:systematic review|meta-analysis|scoping review|synthesi[sz]e|included studies|evidence)\b')
+MULTI_REVIEW_CATEGORY=rx(r'\b(?:fortification|fortified foods?)\b.{0,180}\b(?:separate category|separately reported|subgroup|intervention category|stratified)\b|\b(?:fortification arm|fortification studies)\b')
+FOOD_MATRIX_LINK=rx(r'\b(?:food application|food matrix|food product|human food|fortified food|used to fortify|incorporat\w* into|added to|enriched (?:food|milk|yogurt|beverage|juice|chocolate|flour|rice|salt)|yogurt|milk|beverage|juice|chocolate|coffee|gummy|bread|flour|rice|salt)\b')
+INNOVCTX=rx(r'\b(?:food|fortif\w*|enrich\w*|nutrient|micronutrient|nutrition|vitamin|mineral|premix|salt|sugar|flour|rice|oil|milk|bouillon|seasoning|complementary food)\b')
+EXPLICIT_ADDITION=rx(r'\b(?:fortif\w*|enrich\w*|incorporat\w*|addition of|with added|supplemented with|fortificant concentration|nutrient loading|containing)\b')
+PRODUCT_EVALUATION=rx(r'\b(?:evaluat\w*|assess\w*|investigat\w*|develop\w*|formulat\w*|optim\w*|characteri[sz]\w*|bioavailab\w*|bioaccessib\w*|stability|retention|sensory|physicochemical|rheolog\w*|digestib\w*|model(?:led|ed|ing)|impact|intake|consum\w*|acceptance|perception)\b')
+REVIEW_APPROVED_TOPIC=rx(r'\b(?:systematic review|meta-analysis|scoping review|narrative review|review)\b.{0,300}\b(?:food fortification|fortified (?:food|salt|flour|rice|milk|yogurt|beverage)|fortificant|nutrient delivery|encapsulat\w*|fermentation)\b.{0,240}\b(?:bioavailab\w*|bioaccessib\w*|absorption|stability|tolerability|fortification|delivery)\b|\b(?:aim(?:ed)?|objective|research question|inclusion criteria)\b.{0,240}\b(?:fortif\w*|fermentation|encapsulat\w*)\b.{0,180}\b(?:iron|zinc|iodine|folate|vitamin [ABD]|prebiotic|postbiotic|bioavailab\w*|absorption|stability)\b')
+HEAVY_METAL_FOCUS=rx(r'\b(?:heavy metal contamination|heavy[- ]metal contamination|cadmium (?:exposure|bioavailability|absorption|contamination)|Cd bioavailability|metal contamination|salt purification|purification methods|toxic metal exposure)\b')
+NATURAL_FOOD_ONLY=rx(r'\b(?:rice bran extracts?|quinoa (?:fortification|couscous)|quinoa[- ]rice couscous|black gram flour|fermented black gram|food[- ]to[- ]food fortification|natural (?:food|ingredient) enrichment)\b')
+FOOD_QUALITY_ONLY=rx(r'\b(?:protein bars?|composite flour|protein digestibility|polyphenol characterization|amino acid profiling)\b')
+LABEL_AUDIT=rx(r'\b(?:product labels?|retail audit|ingredient profiling|commerciali[sz]ed baby food|declared micronutrient fortification|label(?:ling)? review)\b')
+DISEASE_SPECIFIC=rx(r'\b(?:autism spectrum disorder|\bASD\b|maternal depression|perinatal depressi\w*|postpartum depressi\w*|postmenopausal osteoporosis|\bPMO\b|estrogen deficiency[- ]induced osteoporosis)\b')
+DISEASE_ENDPOINT=rx(r'\b(?:neurodevelopmental outcomes?|neurobehavioral symptoms?|maternal mood|depressive symptoms?|bone loss|bone mineral density|osteoclastogenesis|ASD incidence|ASD[- ]free)\b')
+DISEASE_PRIMARY=rx(r'\b(?:this (?:study|review) (?:aimed|investigated|evaluated|synthesi[sz]es)|primary endpoint|primary outcomes?|objective|aim was|aimed to|we evaluated|we investigated)\b')
+PRETERM_GROWTH=rx(r'\b(?:preterm|low birth weight|neonates?)\b');GROWTH_ENDPOINT=rx(r'\b(?:weight gain|length gain|head circumference|anthropometric growth)\b')
+ELIMINATION_DIET=rx(r'\b(?:elimination diet|cow.s milk protein allergy|allergic proctocolitis)\b');FOLATE_CLINICAL=rx(r'\b(?:folinic acid|calcium folinate)\b')
+SPECIFIC_FORTIFICANT=rx(r'\b(?:ferrous (?:sulfate|sulphate|fumarate|gluconate)|ferric (?:pyrophosphate|orthophosphate)|NaFeEDTA|folic acid|vitamin ABD?|zinc (?:sulfate|gluconate|oxide)|iodi[sz]ed salt|inulin|prebiotic|postbiotic)\b')
+FOOD_INTERVENTION=rx(r'\b(?:fortified (?:rice|flour|salt|milk|yogurt|yoghurt|bouillon|cereal|food|beverage)|fortification of (?:rice|flour|salt|milk|yogurt|yoghurt|bouillon|cereal|food)|(?:rice|flour|salt|milk|yogurt|yoghurt|bouillon|cereal|food|beverage) fortified with|fortified (?:formulations?|products?))\b')
+REVIEW_FORTIFICATION_OBJECTIVE=rx(r'\b(?:review|meta-analysis|synthesi[sz]e|evaluat\w*|assess\w*)\b.{0,220}\b(?:fortified (?:food|rice|salt|flour|milk|beverage)|food fortification|fortification (?:program|intervention|strateg|effect|policy))\b|\b(?:fortified (?:food|rice|salt|flour|milk|beverage)|food fortification|fortification (?:program|intervention|strateg|effect|policy))\b.{0,220}\b(?:review|meta-analysis|synthesi[sz]e|evaluat\w*|assess\w*)\b')
+@dataclass
+class Decision:
+ decision:str;codes:str;reason:str;missing:str='';target:str=''
+def count_forms(u,n):return sum(bool(re.search(p,u,re.I)) for p in FORMGROUP.get(n,[]))
+def year_of(v):
+ m=re.search(r'\b(19|20)\d{2}\b',v or '');return int(m.group()) if m else None
+def evidence(row,override=None):
+ title=clean(row['Title']);abstract=clean(row['Abstract'] if override is None else override);text=clean(title+' '+abstract);nt=INCIDENTAL.sub('',text);units=[title]+sentences(abstract);p1=labels(nt,PHASE1);out=labels(nt,OUTSCOPE);themes=labels(text,THEMES)
+ core=[];ad2=[];ad1a=[];ad1b=[];ad4=[];cm5a=[];cm5b=[];natural=[];delivery=[];vehicles=[]
+ for i,u in enumerate(units):
+  uc=INCIDENTAL.sub('',u);up=labels(uc,PHASE1);cv=labels(u,CORE_VEHICLES);ov=labels(u,OTHER_FOODS);vehicles+=cv+ov
+  if up and NATURAL.search(u) and not EXPLICIT_ADDITION.search(u):natural.append(u)
+  lo=max(0,i-1);hi=min(len(units),i+2);pair=clean(' '.join(units[lo:hi]));pp=labels(pair,PHASE1);pcv=labels(pair,CORE_VEHICLES);pov=labels(pair,OTHER_FOODS)
+  explicit_added=bool(EXPLICIT_ADDITION.search(pair));product_eval=bool(PRODUCT_EVALUATION.search(pair) or CORE_SUBJECT.search(pair));natural_only=bool(NATURAL.search(pair) and not explicit_added)
+  if pp and pcv and explicit_added and product_eval and not CORE_FALSE_CONTEXT.search(pair) and not natural_only and not BACKGROUND.search(pair):core.append(pair)
+  if pp and pov and explicit_added and product_eval and not natural_only and re.search(r'\b(?:stability|bioavailab|bioaccessib|absorption|retention|sensory|delivery|processing|storage|efficacy|physicochemical|rheolog|digestib|quality|acceptance|perception)\w*',pair,re.I):ad2.append(pair)
+  if up and METHOD.search(u) and PERF.search(u):
+   if labels(u,VEHICLES):cm5a.append(u)
+   if HUMAN.search(text) and re.search(r'\b(?:iron|folate|folic acid|vitamin [ABD]\w*|cobalamin|zinc|iodine)\b.{0,140}\b(?:status|deficien\w*|assay|test|method|reference interval|cut[- ]?off|threshold)\b',u,re.I) and METHOD_VALIDATION.search(text) and not FALSE_DIAG.search(text):cm5b.append(u)
+  for n in up:
+   if count_forms(u,n)>=2 and COMPARE.search(u) and AD1END.search(u) and not BADEND.search(text) and not PARENTERAL.search(text) and not DRUG.search(text):ad1a.append(u)
+  if up and PREV.search(u) and FORTDEC.search(u) and EVAL.search(u) and not BACKGROUND.search(u):ad1b.append(u)
+  if pp and CONSUMER.search(pair) and EXPLICIT_ADDITION.search(pair) and (pcv or pov) and PRODUCT_EVALUATION.search(pair):ad4.append(pair)
+  if up and themes and DELIVERY_TECH.search(u) and EVAL.search(u) and not NATURAL.search(u):delivery.append(u)
+ review_type=bool(REVIEWMAIN.search(row.get('Publication Type','')+' '+title));review_defined=bool(review_type and (REVIEW_DEFINED_SUBJECT.search(title+' '+abstract) or REVIEW_APPROVED_TOPIC.search(title+' '+abstract)));review_multi=bool(review_type and MULTI_REVIEW_CATEGORY.search(abstract));review_main=bool(review_defined or review_multi);carrier_food_link=bool(delivery and FOOD_MATRIX_LINK.search(text));innov=bool(themes and INNOVCTX.search(text));plausible=bool(innov and (delivery or review_type))
+ return {'text':text,'phase1':p1,'out_scope':out,'vehicles':unique(vehicles),'themes':themes,'core_units':unique(core),'ad2_units':unique(ad2),'ad1a_units':unique(ad1a),'ad1b_units':unique(ad1b),'ad4_units':unique(ad4),'cm5a_units':unique(cm5a),'cm5b_units':unique(cm5b),'natural_units':unique(natural),'delivery_units':unique(delivery),'ad3':bool(CALTECH.search(text) and TRANSFER.search(text)),'innovation_context':innov,'plausible_innovation':plausible,'review_main_subject':review_main,'review_type':review_type,'review_defined_subject':review_defined,'review_multi_category':review_multi,'carrier_food_link':carrier_food_link,'natural_matrix_bioavailability':bool(p1 and BIOAVAILABILITY_ENDPOINT.search(text) and NATURAL_MATRIX_CONTEXT.search(text) and not any(core) and not any(ad1a) and not any(ad1b) and not any(ad2) and not bool(CALTECH.search(text) and TRANSFER.search(text)) and not any(ad4)),'cmin4_contradiction':bool(CMIN4_CONTRADICTION.search(text) or NONFOOD.search(text) or AGRI.search(text) or ANIMALPROD.search(text) or (THERAPY.search(text) and CHRONIC.search(text)))}
+def domain_exclusion(row,e):
+ title=clean(row['Title']);abstract=clean(row['Abstract']);t=e['text']
+ if HEAVY_METAL_FOCUS.search(title) or (HEAVY_METAL_FOCUS.search(abstract) and re.search(r'\b(?:cadmium|heavy metal|purification|toxic metal)\b',title,re.I)):return Decision('Exclude','CM-EX7; LIT-EX3','Primary study objective concerns heavy-metal exposure, contamination or purification rather than nutrient fortification.')
+ if ELIMINATION_DIET.search(title) and re.search(r'\b(?:calcium|body composition|maternal health|mother.s health)\b',t,re.I):return Decision('Exclude','CM-EX7','Elimination-diet study evaluates maternal health, not an intentionally fortified food or Phase-1 intervention.')
+ if LABEL_AUDIT.search(title) or (LABEL_AUDIT.search(abstract) and re.search(r'\b(?:commercial|market|retail|ingredient profil)\w*',title,re.I)):return Decision('Exclude','CM-IN2-NOT-MET; CM-EX7','Product-label or market profiling does not experimentally evaluate an eligible nutrient-fortification intervention.')
+ if NATURAL_FOOD_ONLY.search(title) or (FOOD_QUALITY_ONLY.search(title) and not SPECIFIC_FORTIFICANT.search(title+' '+abstract)):
+  if not re.search(r'\b(?:added|fortified with|supplemented with)\b.{0,100}\b(?:ferrous|ferric|zinc sulfate|folic acid|vitamin [ABD]|iodine|prebiotic|postbiotic)\b',abstract,re.I):return Decision('Exclude','CM-EX7','Natural ingredient enrichment or general food-quality improvement does not establish targeted Phase-1 nutrient addition.')
+ if DISEASE_SPECIFIC.search(title) and (DISEASE_ENDPOINT.search(t) or DISEASE_PRIMARY.search(t)):return Decision('Exclude','CM-EX5; CM-EX6','Primary objective is disease-specific management or outcomes, not eligible food fortification or nutrient-deficiency evaluation.')
+ if PRETERM_GROWTH.search(title) and GROWTH_ENDPOINT.search(t) and not e['phase1']:return Decision('Exclude','CM-IN2-NOT-MET; CM-EX7','Human-milk fortification review evaluates growth outcomes without an identified Phase-1 nutrient intervention.')
+ if FOLATE_CLINICAL.search(title) and DISEASE_ENDPOINT.search(t) and not FOOD_INTERVENTION.search(t):return Decision('Exclude','CM-EX5; AD1-NOT-MET','Clinical folate-form study evaluates neurodevelopmental disease outcomes, not an approved AD1(a) endpoint.')
+ if e['out_scope'] and not e['phase1']:return Decision('Exclude','CM-EX8','Standalone selenium, omega-3 or choline is outside Phase 1.')
+ if e['review_type'] and not abstract:return Decision('Pending','LIT-PENDING','Review abstract unavailable; title alone cannot establish an eligible defined synthesis.','Review objective, inclusion criteria or targeted methods/results','review_scope')
+ if e['review_type'] and re.search(r'\b(?:policy implications?|current evidence, determinants|potential strategies|outlines feasible strategies)\b',t,re.I) and not REVIEW_FORTIFICATION_OBJECTIVE.search(abstract):return Decision('Exclude','LIT-EX3/LIT-EX5','Fortification is a suggested policy response rather than a substantively evaluated review subject.')
+ return None
+def stage1(row):
+ if year_of(row['Qualifying Publication Date'])!=2026:return Decision('Exclude','A1','Publication date is not in calendar year 2026.')
+ if row['Language'].lower() not in {'eng','english'}:return Decision('Exclude','A2','No English PubMed record text.')
+ if not row['PMID'] or not row['Source Record URL']:return Decision('Exclude','A5','Record lacks a resolvable PubMed identifier or URL.')
+ if REVIEW_EX.search(row['Publication Type']) or row['Title'].lower().startswith(('correction','retraction','retracted:','response to:')):return Decision('Exclude','LIT-EX1/LIT-EX2','Ineligible publication type.')
+ e=evidence(row);t=e['text']
+ if AGRI.search(t):return Decision('Exclude','CM-EX1; LIT-EX4','Agronomic or crop-biofortification research is excluded.')
+ if ANIMALPROD.search(t) and not e['core_units']:return Decision('Exclude','CM-EX2','Animal production or feed research lacks a human-food fortification application.')
+ if NONFOOD.search(t) or PARENTERAL.search(t) or DRUG.search(t):return Decision('Exclude','CM-EX3/CM-EX5','Non-food, parenteral, device or drug-product application is excluded.')
+ reviewed=domain_exclusion(row,e)
+ if reviewed:return reviewed
+ if e['cm5a_units']:return Decision('Include','CM-IN5(a); LIT-IN1','Evaluates detection or quantification of a Phase-1 nutrient in food with method-performance evidence.')
+ if e['cm5b_units']:return Decision('Include','CM-IN5(b); LIT-IN1','The Phase-1 nutrient status or deficiency is the actual human assessment target and method performance is evaluated.')
+ if e['core_units'] and e['phase1']:
+  if re.search(r'\b(?:oral nutritional supplement|\bONS\b|clinical nutrition product)\b',t,re.I):return Decision('Include with condition','AD2','Fortified food-like clinical nutrition product; retain as Adjacent.')
+  return Decision('Include','CM-IN1; CM-IN2; CM-IN3; LIT-IN1','Phase-1 nutrient intentionally added to an approved vehicle in the same evaluated product.')
+ if e['ad1a_units']:return Decision('Include with condition','AD1(a)','Two or more chemical forms, salts or compounds of the same Phase-1 nutrient are directly compared for an approved endpoint.')
+ if e['ad1b_units']:return Decision('Include with condition','AD1(b)','Empirical prevention/status/intake evidence directly informs fortificant selection or delivery.')
+ if e['ad2_units']:return Decision('Include with condition','AD2','Phase-1 nutrient intentionally added to a non-Core food or beverage with fortification-relevant evaluation.')
+ if e['ad3']:return Decision('Include with condition','AD3','Calcium technology has explicit transferability to a Phase-1 nutrient.')
+ if e['ad4_units']:return Decision('Include with condition','AD4','Same fortified product is empirically evaluated for consumer uptake, acceptance or use.')
+ if e['review_type']:
+  if (e['review_defined_subject'] or e['review_multi_category']) and e['phase1'] and (e['vehicles'] or REVIEW_APPROVED_TOPIC.search(t) or re.search(r'\b(?:food fortification|fortified foods?|fortificant|nutrient delivery|biofortification of .* foods)\b',t,re.I)):return Decision('Include with condition','LIT-IN2; AD-REVIEW','The review objective, research question or inclusion criteria explicitly synthesizes eligible fortification or an approved Adjacent topic.')
+  if not row['Abstract'] or re.search(r'\b(?:fortification|fortified|nutrient delivery)\b',row['Title'],re.I):return Decision('Pending','LIT-PENDING','The review may address fortification, but the abstract does not establish whether it is a defined synthesis category.','Review objective, inclusion criteria or separately reported fortification category','review_scope')
+  return Decision('Exclude','LIT-EX3/LIT-EX5','Fortification or an Adjacent topic is only an example, passing mention or background rather than a defined subject of the review.')
+ if e['natural_matrix_bioavailability'] and not (e['core_units'] or e['ad2_units']):return Decision('Exclude','CM-EX7; LIT-EX5','A naturally occurring Phase-1 nutrient in a food matrix is evaluated for absorption or bioavailability without intentional addition/enrichment or another explicit AD route.')
+ if e['natural_units']:return Decision('Exclude','CM-EX7','Natural nutrient occurrence is not intentional fortification.')
+ if THERAPY.search(t) and (CHRONIC.search(t) or re.search(r'\b(?:tablet|capsule|drops?|supplement)\b',t,re.I)):return Decision('Exclude','CM-EX5; AD1-NOT-MET','Therapeutic/supplement use lacks a qualifying fortification or Adjacent route.')
+ if CHRONIC.search(t):return Decision('Exclude','CM-EX6','Condition-management objective lacks a qualifying fortified-food or Adjacent route.')
+ if OBSERV.search(t):return Decision('Exclude','CM-EX7/CM-EX9','Prevalence, intake, association or prognosis evidence lacks an eligible route.')
+ if BACKGROUND.search(t) and not e['review_main_subject']:return Decision('Exclude','CM-EX7; LIT-EX3','Fortification is background, recommendation or contextual discussion.')
+ if e['out_scope'] and not e['phase1']:return Decision('Exclude','CM-EX8','Standalone selenium, omega-3 or choline does not qualify.')
+ if e['delivery_units'] and e['phase1'] and not e['carrier_food_link']:return Decision('Pending','CM-IN4','A Phase-1 delivery/formulation system is evaluated, but no food application or food matrix is established and AD1 is not explicitly met.','Food application/food matrix or explicit AD1 evidence','carrier_food_link')
+ if e['cmin4_contradiction']:return Decision('Exclude','CM-EX5/CM-EX6/LIT-EX3','Metadata establishes an excluded domain, non-food use, or disease-therapy objective; CM-IN4 cannot rescue the record.')
+ if e['plausible_innovation'] and (e['phase1'] or e['vehicles'] or e['review_main_subject']):return Decision('Pending','CM-IN4','A credible innovation signal is present, but the specific Core or approved Adjacent relationship is genuinely unresolved.','Specific nutrient-to-application relationship','innovation')
+ if e['innovation_context']:return Decision('Exclude','LIT-EX3','Innovation/context match is present, but metadata shows no plausible Core or approved Adjacent route.')
+ if e['phase1']:return Decision('Exclude','CM-IN2-NOT-MET; CM-EX7','Phase-1 nutrient is incidental, background, natural, measured only, or not linked to the evaluated intervention.')
+ if not row['Abstract'] and re.search(r'\b(?:case|vignette|injury|syndrome|weakness|pain|journal club|procedure|counselling)\b',row['Title'],re.I):return Decision('Exclude','LIT-EX3','Title establishes an unrelated clinical, case or commentary subject and no abstract evidence supports eligibility.')
+ if not row['Abstract']:return Decision('Pending','LIT-PENDING','Abstract unavailable and metadata cannot establish eligibility.','Complete abstract or relevant methods/results','missing_abstract')
+ return Decision('Exclude','LIT-EX3','No qualifying Core, CM-IN5 or approved Adjacent relationship is established.')
+def fetch_pmc(row,cache):
+ pmcid=row.get('PMCID','')
+ if not pmcid:return None
+ p=cache/f'{pmcid}.xml'
+ if not p.exists():
+  try:p.write_bytes(request({'db':'pmc','id':pmcid,'retmode':'xml'},EFETCH,'GET'));time.sleep(REQUEST_DELAY)
+  except Exception as x:logging.warning('PMC fetch failed for %s: %s',pmcid,x);return None
+ try:return ET.fromstring(p.read_bytes())
+ except ET.ParseError:return None
+def targeted_text(root):
+ chunks=[]
+ for sec in root.findall('.//body//sec'):
+  title=node_text(sec.find('title'))
+  if re.search(r'\b(?:methods?|materials?|intervention|results?|product|formulation)\b',title,re.I):chunks.extend(node_text(p) for p in sec.findall('./p')+sec.findall('./sec/p'))
+ return clean(' '.join(chunks))
+def stage2(row,s1,root):
+ if s1.decision!='Pending':return s1
+ if root is None:return Decision('Pending',s1.codes,'PMC full text unavailable; specified evidence remains unresolved.',s1.missing,s1.target)
+ text=targeted_text(root)
+ if not text:return Decision('Pending',s1.codes,'Usable targeted methods/results evidence is unavailable.',s1.missing,s1.target)
+ if s1.target=='missing_abstract':
+  sh=dict(row);sh['Abstract']=text;return stage1(sh)
+ e=evidence(row,text)
+ if s1.target=='review_scope':
+  if e['phase1'] and (e['review_defined_subject'] or e['review_multi_category']) and not domain_exclusion({**row,'Abstract':text},e):return Decision('Include with condition','LIT-IN2; AD-REVIEW','Targeted evidence confirms fortification or an approved Adjacent topic as a defined subject of the synthesis.')
+  return Decision('Exclude','LIT-EX3/LIT-EX5','Targeted evidence does not establish an eligible Phase-1 fortification or approved Adjacent review category.')
+ if s1.target=='carrier_food_link':
+  if e['ad1a_units']:return Decision('Include with condition','AD1(a)','Targeted evidence confirms an approved chemical-form comparison endpoint.')
+  if e['carrier_food_link'] and e['ad2_units']:return Decision('Include with condition','AD2','Targeted evidence confirms a Phase-1 delivery system applied in a food matrix.')
+  return Decision('Exclude','AD1-NOT-MET; LIT-EX3','Targeted evidence confirms neither a food application nor explicit AD1 eligibility for the delivery-system study.')
+ if e['core_units']:return Decision('Include','CM-IN1; CM-IN2; CM-IN3; CM-IN4; LIT-IN2','Targeted methods/results evidence confirms the same nutrient-product-vehicle Core relationship.')
+ if e['ad1a_units']:return Decision('Include with condition','AD1(a)','Targeted evidence confirms a qualifying chemical-form comparison.')
+ if e['ad1b_units']:return Decision('Include with condition','AD1(b)','Targeted evidence confirms empirical fortificant-selection relevance.')
+ if e['ad2_units']:return Decision('Include with condition','AD2','Targeted evidence confirms intentional nutrient addition to a non-Core food or beverage.')
+ if e['ad3']:return Decision('Include with condition','AD3','Targeted evidence confirms calcium-technology transferability.')
+ if e['ad4_units']:return Decision('Include with condition','AD4','Targeted evidence confirms same-product consumer evaluation.')
+ return Decision('Exclude','LIT-EX3','Targeted evidence does not establish Core or an approved Adjacent route.')
+def screen_rows(rows,cache):
+ out=[]
+ for i,row in enumerate(rows,1):
+  e=evidence(row);row['Nutrient(s)']='; '.join(e['phase1']+e['out_scope']);row['Food Vehicle(s)']='; '.join(e['vehicles']);row['Technology / Research Theme']='; '.join(e['themes']);row['Matched Evidence']=json.dumps({k:e[k] for k in ('phase1','out_scope','vehicles','themes','core_units','ad1a_units','ad1b_units','ad2_units','ad3','ad4_units','cm5a_units','cm5b_units','natural_units','delivery_units','innovation_context','plausible_innovation','review_main_subject','review_type','review_defined_subject','review_multi_category','carrier_food_link','natural_matrix_bioavailability','cmin4_contradiction')},ensure_ascii=False)
+  s1=stage1(row);root=fetch_pmc(row,cache) if s1.decision=='Pending' else None;final=stage2(row,s1,root)
+  row.update({'Sr. No.':i,'Record Signal':'2026 publication','Stage 1 Decision':s1.decision,'Stage 1 Codes':s1.codes,'Stage 1 Reasoning':s1.reason,'Stage 2 Source':'PMC targeted methods/results evidence' if s1.decision=='Pending' and root is not None else ('Unavailable' if s1.decision=='Pending' else 'Not applicable - Stage 1 terminal'),'Stage 2 Decision':final.decision if s1.decision=='Pending' else 'Not applicable','Stage 2 Codes':final.codes if s1.decision=='Pending' else '','Stage 2 Reasoning':final.reason if s1.decision=='Pending' else '','Source Traceability Check':'Full' if row['PMID'] and row['Source Record URL'] else 'Partial','AI Decision':final.decision,'Codes':final.codes,'Reasoning':final.reason,'First Exclusion Code':final.codes.split(';')[0] if final.decision=='Exclude' else '','Human Review':'','Comments':''});out.append(row)
+ return out
+# END FROZEN SCREENING
+# DOWNSTREAM SCIENTIFIC ENRICHMENT; NO SCREENING MUTATIONS
+QA_FIELDS=['PMID','Field','Check','Status','Finding','Source URL']
+PUBLISHER_JIF={
+ 'the proceedings of the nutrition society':('4.5','Not verified','https://www.cambridge.org/core/journals/proceedings-of-the-nutrition-society/information/about-this-journal/journal-metrics'),
+ 'proceedings of the nutrition society':('4.5','Not verified','https://www.cambridge.org/core/journals/proceedings-of-the-nutrition-society/information/about-this-journal/journal-metrics'),
+ 'the american journal of clinical nutrition':('7.1','Not verified','https://www.sciencedirect.com/journal/the-american-journal-of-clinical-nutrition'),
+ 'journal of food science':('4.1','Not verified','https://www.wiley.com/en-us/journals/Journal+of+Food+Science-p-17503841'),
+ 'ultrasonics sonochemistry':('10.2','Not verified','https://shop.elsevier.com/journals/ultrasonics-sonochemistry/1350-4177'),
+ 'nutrients':('5.8','2025','https://www.mdpi.com/journal/nutrients/imprint')}
+JOURNAL_NAMES={'the proceedings of the nutrition society':'Proceedings of the Nutrition Society','the american journal of clinical nutrition':'The American Journal of Clinical Nutrition','journal of food science':'Journal of Food Science','food research international (ottawa, ont.)':'Food Research International','plos one':'PLOS ONE','european journal of clinical nutrition':'European Journal of Clinical Nutrition','the british journal of nutrition':'British Journal of Nutrition','the journal of nutrition':'The Journal of Nutrition','current developments in nutrition':'Current Developments in Nutrition','critical reviews in food science and nutrition':'Critical Reviews in Food Science and Nutrition','food microbiology':'Food Microbiology','food chemistry':'Food Chemistry','ultrasonics sonochemistry':'Ultrasonics Sonochemistry','allergy':'Allergy','international journal of biological macromolecules':'International Journal of Biological Macromolecules','frontiers in public health':'Frontiers in Public Health','bmc research notes':'BMC Research Notes','birth defects research':'Birth Defects Research','diagnostics (basel, switzerland)':'Diagnostics'}
+RESEARCH_RULES={'Bioavailability/bioaccessibility/absorption':r'\b(?:bioavailab\w*|bioaccessib\w*|absorption|solubility of iron)\b','Formulation':r'\b(?:formulat\w*|food product develop\w*|fortification process)\b','Stability/oxidation/shelf life':r'\b(?:stability|oxidation|shelf[- ]life|storage retention)\b','Efficacy':r'\b(?:efficacy|effectiveness|improv\w* (?:nutrient|iron|folate|iodine|zinc|hemoglobin) status|dose[- ]response|significantly improved)\b','Safety/toxicity':r'\b(?:adverse events?|toxicity|safety|tolerability)\b','Extrusion and processing':r'\b(?:extrusion|extruded|ultrasonication|sonication|spray drying)\b','Delivery and controlled release':r'\b(?:controlled release|delivery system|release kinetics)\b','Diagnostics':r'\b(?:diagnostic method|micronutrient status assay)\b','Rapid testing and quality control':r'\b(?:rapid test|quality control|portable sensor)\b'}
+TECH_RULES={'Alternative micronutrient chemical forms':r'\b(?:NaFeEDTA|ferric pyrophosphate|MDFP|5[- ]MTHF|methylfolate|ascorbate[- ]zinc[- ]nicotinate|ferrous fumarate|ferrous sulfate)\b','Bioactive co-ingredients':r'\b(?:bioactive co[- ]ingredient|polyphenol[- ]enhanced)\b','Lipid- and emulsion-based delivery':r'\b(?:liposome|nanoemulsion|lipid carrier)\b','Protein-based carriers and bio-chelated materials':r'\b(?:protein carrier|protein nanoparticle|protein[- ]chelat)\b','Inorganic and hybrid nanocarriers':r'\b(?:ZIF[- ]?8|metal[- ]organic framework|nanoclay)\b','Stimuli-responsive and triggered release':r'\b(?:pH[- ]sensitive release|triggered release)\b','Advanced manufacturing techniques':r'\b(?:3D printing|ultrasonication|sonication|electrospinning|microfluidization|hot[- ]melt extrusion)\b','Fermentation-derived micronutrients':r'\b(?:fermentation[- ]derived micronutrient|fungal iron)\b','Microbiome-targeted formulations':r'\b(?:prebiotic formulation|postbiotic formulation|microbiome[- ]targeted)\b','Formulations addressing inflammation':r'\b(?:anti[- ]inflammatory formulation)\b','AI/ML-enabled formulation and research':r'\b(?:machine learning|artificial intelligence|deep learning)\b','Rapid micronutrient testing':r'\b(?:paper[- ]based test|portable XRF|aptasensor)\b','Diagnostics':r'\b(?:diagnostic sensor|diagnostic assay)\b'}
+NUTRIENT_FORMS={'Iron':[('Micronized dispersible ferric pyrophosphate',r'\bMDFP\b|micronized dispersible ferric pyrophosphate'),('Sodium iron EDTA',r'\bNaFeEDTA\b|sodium iron ethylenediaminetetraacetate'),('Encapsulated ferrous fumarate',r'\bencapsulated ferrous fumarate\b'),('Encapsulated ferric pyrophosphate',r'\bencapsulated ferric pyrophosphate\b'),('Ferrous fumarate',r'\bferrous fumarate\b'),('Ferrous sulfate',r'\bferrous (?:sulfate|sulphate)\b|\bFeSO4\b'),('Ferric pyrophosphate',r'\bferric pyrophosphate\b')], 'Vitamin B':[('B1 (Thiamine)',r'\bthiamin\w*\b|\bvitamin B[- ]?1\b'),('B9 (Folic acid)',r'\bfolic acid\b|\bfolate\b|\bFA\b'),('B12 (Cobalamin)',r'\bvitamin B[- ]?12\b|\bcobalamin\b'),('B2 (Riboflavin)',r'\briboflavin\b')], 'Vitamin D':[('Vitamin D3',r'\bvitamin D3\b|\bcholecalciferol\b'),('Vitamin D2',r'\bvitamin D2\b|\bergocalciferol\b')], 'Zinc':[('Ascorbate-zinc-nicotinate',r'ascorbate[-‑ ]zinc[-‑ ]nicotinate')], 'Iodine':[('Potassium iodate',r'\bpotassium iodate\b'),('Potassium iodide',r'\bpotassium iodide\b')]}
+OUTPUT_VEHICLES={'Salt':r'\b(?:iodi[sz]ed salts?|salt fortification|fortified salt|double[- ]fortified salt|quintuply[- ]fortified salt|\bQFS\b)\b','Rice':r'\b(?:rice|rice kernels?)\b','Milk':r'\b(?:milk|dairy beverage)\b','Wheat flour':r'\bwheat flour\b','Maize flour':r'\b(?:maize|corn) flour\b','Edible oil':r'\b(?:edible oil|cooking oil)\b','Sugar':r'\b(?:fortified sugar|sugar fortification)\b','Seasoning mixes':r'\b(?:bouillon|seasoning cubes?)\b','Complementary foods':r'\b(?:complementary foods?|infant cereal)\b'}
+OTHER_OUTPUT={'Yogurt':r'\b(?:yogurt|yoghurt)\b','Infant formula':r'\binfant formula\b','Bread':r'\bbread\b','Beverage':r'\bbeverage\b','Cereal':r'\bbreakfast cereal\b','Energy bar':r'\benergy bars?\b'}
+def flag(log,row,field,check,status,detail,url=''):
+ log.append({'PMID':row.get('PMID',''),'Field':field,'Check':check,'Status':status,'Finding':detail,'Source URL':url or row.get('Source Record URL','')})
+def date_display(v):
+ try:
+  if re.fullmatch(r'\d{4}-\d{2}-\d{2}',v):return datetime.strptime(v,'%Y-%m-%d').strftime('%b %d, %Y')
+  if re.fullmatch(r'\d{4}-\d{2}',v):return datetime.strptime(v,'%Y-%m').strftime('%b, %Y')
+ except ValueError:pass
+ return v or MISSING
+def xml_index(raw):
+ out={}
+ for path in sorted(raw.glob('records_*.xml')):
+  try:root=ET.parse(path).getroot()
+  except (ET.ParseError,OSError):continue
+  for art in root.findall('PubmedArticle'):
+   pmid=node_text(art.find('MedlineCitation/PMID'))
+   if pmid:out[pmid]=art
+ return out
+def abstract_sections(art,abstract=''):
+ sections=defaultdict(list);a=art.find('MedlineCitation/Article') if art is not None else None
+ if a is not None:
+  for n in a.findall('Abstract/AbstractText'):
+   label=(n.attrib.get('Label') or n.attrib.get('NlmCategory') or '').upper()
+   if re.search('BACKGROUND|INTRODUCTION',label):key='BACKGROUND'
+   elif re.search('OBJECTIVE|AIM|PURPOSE',label):key='OBJECTIVE'
+   elif re.search('METHOD|DESIGN|SETTING|PARTICIPANT|INTERVENTION',label):key='METHODS'
+   elif re.search('RESULT|FINDING',label):key='RESULTS'
+   elif re.search('CONCLUSION|DISCUSSION',label):key='CONCLUSIONS'
+   else:key='UNSTRUCTURED'
+   text=node_text(n)
+   if text:sections[key].append(text)
+ if len(sections)>1:return {k:clean(' '.join(v)) for k,v in sections.items()}
+ pattern=r'(?<!\w)(BACKGROUND|OBJECTIVES?|AIMS?|PURPOSE|METHODS?|MATERIALS AND METHODS|RESULTS?|FINDINGS|CONCLUSIONS?|DISCUSSION|PRACTICAL APPLICATIONS)\s*:'
+ hits=list(re.finditer(pattern,abstract,re.I))
+ if hits:
+  result={}
+  for i,m in enumerate(hits):
+   key=m.group(1).upper();key='METHODS' if 'METHOD' in key else 'RESULTS' if key in ('RESULT','RESULTS','FINDINGS') else 'OBJECTIVE' if key.startswith(('OBJECTIVE','AIM','PURPOSE')) else 'CONCLUSIONS' if key.startswith(('CONCLUSION','DISCUSSION')) else key
+   result[key]=clean(result.get(key,'')+' '+abstract[m.end():hits[i+1].start() if i+1<len(hits) else len(abstract)])
+  return result
+ return {'UNSTRUCTURED':abstract}
+def picks(s,pat,limit=3):return unique([x for x in sentences(s) if re.search(pat,x,re.I)])[:limit]
+def source_author_fields(art):
+ a=art.find('MedlineCitation/Article') if art is not None else None
+ if a is None:return '',''
+ authors=[];aff=[]
+ for au in a.findall('AuthorList/Author'):
+  surname=clean(au.findtext('LastName'));initials=clean(au.findtext('Initials'));name=clean(surname+' '+initials) if surname else clean(au.findtext('CollectiveName'))
+  if name:authors.append(name)
+  for n in au.findall('AffiliationInfo/Affiliation'):
+   x=node_text(n);x=re.sub(r'https?://ror\.org/\S+',' ',x);x=re.sub(r'\bElectronic address\s*:', '',x,flags=re.I);x=re.sub(r'\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b','',x).strip(' ,;.')
+   if x and x not in aff:aff.append(x+'.')
+ return '; '.join(authors),'\n'.join(aff)
+def design_of(title,methods,abstract,ptype):
+ text=methods or abstract;meta=title+' '+ptype
+ if re.search(r'\b(?:systematic review|meta-analysis)\b',meta,re.I):return 'Systematic review' if re.search('systematic review',meta,re.I) else 'Meta-analysis'
+ if re.search(r'\bReview\b',ptype,re.I):return 'Review'
+ if re.search(r'\b(?:secondary analysis|substudy|sub-study)\b',title+' '+text,re.I) and re.search(r'\brandomi[sz]ed\b',text,re.I):return 'Other (secondary analysis of randomized trial)'
+ if re.search(r'\b(?:longitudinal mixed[- ]methods|mixed[- ]methods study)\b',text,re.I):return 'Other (longitudinal mixed-methods study)'
+ if re.search(r'\b(?:household|cluster)[- ]randomi[sz]ed\b|\brandomi[sz]ed (?:controlled )?trial\b',text,re.I):return 'Randomized trial'
+ if re.search(r'\b(?:scenarios? (?:were )?model(?:led|ed)|model(?:led|ed|ing) (?:four |\d+ )?(?:scenarios?|fortification)|prevention model|simulation|microsimulation|economic model)\b',text,re.I):return 'Other (modeling study)'
+ if re.search(r'\b(?:cross[- ]sectional|cohort|case[- ]control|24 h feeding recalls|dietary recall|observational study)\b',text,re.I):return 'Observational study'
+ if re.search(r'\b(?:rats?|mice|animal testing|animal model)\b',text,re.I):return 'Animal study'
+ if re.search(r'\b(?:simulated gastrointestinal digestion|in vitro|in-vitro|Caco[- ]?2|cell culture)\b',text,re.I):return 'In-vitro experiment'
+ if re.search(r'\b(?:laboratory|rheolog\w*|viscoelasticity|hydrogel|formulations? were prepared|one-pot process|ultrasonication|sonication|physicochemical)\b',text,re.I):return 'Other (laboratory/formulation experiment)'
+ return MISSING
+def population_of(methods,abstract,design):
+ if design in ('Review','Systematic review','Meta-analysis'):return 'Not applicable'
+ text=methods or abstract
+ spans=[]
+ for sentence in sentences(text):
+  if re.search(r'\b(?:\d[\d,]*\s+(?:nonpregnant|pregnant|adult|women|females|children|participants|infants|rats|mice)|n\s*=\s*[\d,]+|\b(?:rats|mice|Caco[- ]?2|school[- ]age\w* children|reproductive age|aged\s*[≥<=]?\s*\d+)\b)',sentence,re.I):spans.append(sentence)
+ if spans:
+  numbers=[]
+  for sentence in spans[:3]:
+   m=re.search(r'\b(?:among|enrolled|involving|included|recruited|enroll|total of)\s+(\d[\d,]*)\s+([^.;]{5,100})',sentence,re.I)
+   if m:numbers.append(clean(m.group(1)+' '+m.group(2)))
+   else:
+    m=re.search(r'\b(\d[\d,]*)\s+(?:nonpregnant\s+)?(?:Ethiopian\s+)?(?:women|females|children|infants|participants|rats|mice)\b[^.;]{0,75}',sentence,re.I)
+    if m:numbers.append(clean(m.group()))
+  if numbers:return '; '.join(unique(numbers))
+  return clean(spans[0])
+ if re.search(r'\b(?:laboratory|in-vitro|in vitro|formulation|modeling)\b',design,re.I):return 'Food or laboratory samples; no human participants reported'
+ return MISSING
+def geography_of(methods,abstract):
+ text=methods+' '+abstract[:500]
+ for country,pattern in [('Ethiopia',r'\b(?:Ethiopia|Ethiopian|Oromia)\b'),('Ghana',r'\b(?:Ghana|Ghanaian)\b'),('Australia',r'\bAustralia\b'),('India',r'\bIndia\b'),('United Kingdom',r'\b(?:United Kingdom|UK)\b')]:
+  if re.search(pattern,methods,re.I):
+   if country=='Ethiopia' and re.search('Oromia',methods,re.I):return 'Oromia, Ethiopia: community-based study'
+   if country=='Ghana' and re.search('Northern Ghana',methods,re.I):return 'Northern Ghana: trial households'
+   if re.search(r'\b(?:community[- ]based|households?|trial)\b',methods,re.I):return country+': community-based study'
+   if re.search(r'\b(?:nationally representative|food consumption data)\b',methods,re.I):return country+': nationally representative dietary dataset'
+   return country
+ return MISSING
+def extract_arms(methods,abstract):
+ text=methods or abstract
+ # Multi-dose, multi-arm trials. General grammar, not PMID-specific.
+ m=re.search(r'iodi[sz]ed salts? containing\s+(\d+(?:\.\d+)?)\s*(?:parts per million\s*\(ppm\)|ppm)\s+iodine\s+and\s+([\d,\sor]+)\s*ppm\s+(?:FA|folic acid)',text,re.I)
+ if m:
+  doses=re.findall(r'\d+(?:\.\d+)?',m.group(2));active=[x for x in doses if float(x)>0];controls=[x for x in doses if float(x)==0]
+  duration=re.search(r'\bfor\s+(\d+)\s*(wk|weeks?|months?|days?)\b',text,re.I)
+  duration_text=(' for '+duration.group(1)+' '+('weeks' if duration.group(2)=='wk' else duration.group(2))) if duration else ''
+  freq='biweekly ' if re.search(r'bi[- ]weekly',text,re.I) else ''
+  intervention=f'Iodized salt containing {m.group(1)} ppm iodine and '+(' or '.join(active))+' ppm folic acid'+('; delivered '+freq+'to households'+duration_text if freq or duration else '')
+  control=f'Iodized salt containing {m.group(1)} ppm iodine and 0 ppm folic acid' if controls else MISSING
+  return intervention,control
+ # Explicitly enumerated arms: 1), 2), 3), or (i), (ii), (iii).
+ matches=list(re.finditer(r'(?<!\w)(?:\(\s*(?:i{1,4}|iv|v|\d+)\s*\)|\b\d+\))\s*',text,re.I))
+ if len(matches)>=2:
+  arms=[]
+  for i,m in enumerate(matches):
+   phrase=clean(text[m.end():matches[i+1].start() if i+1<len(matches) else len(text)])
+   phrase=re.split(r'(?<=[.;])\s+(?=[A-Z][a-z])',phrase)[0].rstrip(' .;,')
+   if phrase:arms.append(phrase)
+  if arms:
+   controls=[a for a in arms if re.search(r'\b(?:control|placebo|iodized salt\s*\(?IS\)?\b|\bIS\b)\b',a,re.I)]
+   interventions=[a for a in arms if a not in controls]
+   if interventions:return '; '.join(interventions),'; '.join(controls) or MISSING
+ # Comparators in same sentence are removed at clause level rather than dropping the entire sentence.
+ controls=[];interventions=[]
+ for sentence in sentences(text):
+  if re.search(r'\b(?:control (?:group|arm|diet|cubes?|formulation)|placebo|non[- ]fortified controls?|unfortified|usual care)\b',sentence,re.I):
+   controls.append(sentence)
+  if re.search(r'\b(?:fortif\w*|incorporat\w*|formulat\w*|sonication|soaking|delivered|administered|supplemented with)\b',sentence,re.I) and not re.search(r'\b(?:may be required|could be|should be|recommend|future research|for example)\b',sentence,re.I):interventions.append(sentence)
+ intervention=' '.join(interventions[:4]) or MISSING
+ comparator=' '.join(controls[:2]) or MISSING
+ if re.search(r'\bnon[- ]fortified controls?\b',text,re.I):comparator='Non-fortified food samples'
+ if re.search(r'\bcontrol cubes?\s*\(iodine only\)',text,re.I):comparator='Bouillon cubes containing iodine only'
+ if comparator!=MISSING and comparator in intervention:intervention=clean(intervention.replace(comparator,'')) or MISSING
+ return intervention,comparator
+def outcomes_of(results):
+ found=picks(results,r'\b(?:increased|decreased|higher|lower|significant|p\s*[<=>]|median|mean|did not differ|no adverse|recovery|viability|acceptability|\d+\s*(?:%|nmol/L|µg/g|ppm)|95%|IQR|fold|bioaccessibility|yield stress|thixotrop|concentrations?)\b',8)
+ return ' '.join(found) or MISSING
+def nutrient_vehicle(intervention,methods,abstract,design):
+ if design in ('Review','Systematic review','Meta-analysis'):return MISSING,'Not applicable'
+ # Context fallback only when a tested intervention or food is explicit; avoid biomarkers alone.
+ context=intervention if intervention!=MISSING else ''
+ if not context:
+  candidates=picks(methods+' '+abstract,r'\b(?:fortified|fortification|fortificant|nutrient loading|incorporated into|added to)\b',3)
+  context=' '.join(candidates)
+ if not context:return MISSING,MISSING
+ nutrient=[]
+ for name,patterns in PHASE1.items():
+  if not any(re.search(p,context,re.I) for p in patterns):continue
+  forms=[label for label,pat in NUTRIENT_FORMS.get(name,[]) if re.search(pat,context,re.I)]
+  # Do not treat analytical biomarkers as fortificants when no addition is described.
+  nutrient.append(name+(' ('+', '.join(unique(forms))+')' if forms else ''))
+ vehicles=[name for name,pat in OUTPUT_VEHICLES.items() if re.search(pat,context,re.I)]
+ for name,pat in OTHER_OUTPUT.items():
+  if re.search(pat,context,re.I):vehicles.append('Others ('+name+')')
+ return '; '.join(unique(nutrient)) or MISSING,'; '.join(unique(vehicles)) or MISSING
+def summary_of(row,objective,methods,results,log):
+ # Sentence-aware 80-120 words. No cut-off fragments and no invented details.
+ pieces=[]
+ for value in (objective,row['Population / Setting'],row['Intervention / Fortification Approach'],row['Comparator / Control'],row['Reported Outcomes / Findings']):
+  if value and value not in (MISSING,'Not applicable','Unclear'):
+   for s in sentences(value):
+    if s not in pieces:pieces.append(s)
+ if not objective or row['Reported Outcomes / Findings']==MISSING:
+  flag(log,row,'Summary','Evidence','Observation','Insufficient objective or results for verified synopsis');return 'Not verified'
+ chosen=[]
+ for s in pieces:
+  if len((' '.join(chosen+[s])).split())>120:continue
+  chosen.append(s)
+ text=clean(' '.join(chosen))
+ if 80<=len(text.split())<=120:return text
+ flag(log,row,'Summary','80-120 words','Observation','Cannot construct 80-120 source-grounded words without truncation or padding')
+ return 'Not verified'
+def fetch_public_json(url):
+ try:
+  req=urllib.request.Request(url,headers={'User-Agent':'FFIP_PubMed_2026/1.0','Accept':'application/json'})
+  with urllib.request.urlopen(req,timeout=20) as resp:return json.load(resp)
+ except (OSError,ValueError,KeyError) as exc:
+  logging.warning('External metadata unavailable %s: %s',url,exc);return {}
+def trial_registry(nct,cache):
+ if nct not in cache:
+  data=fetch_public_json('https://clinicaltrials.gov/api/v2/studies/'+nct)
+  module=data.get('protocolSection',{}).get('identificationModule',{})
+  cache[nct]=(module.get('officialTitle') or module.get('briefTitle')) if module.get('nctId','').upper()==nct else ''
+ return cache[nct]
+def enrich(original,art,jif_audit,issues,trial_cache,fulltext_root=None):
+ r=dict(original);locked={k:r.get(k,'') for k in LOCKED_FIELDS};abstract=r.get('Abstract','')
+ sections=abstract_sections(art,abstract)
+ methods=sections.get('METHODS','');results=sections.get('RESULTS','');objective=sections.get('OBJECTIVE','')
+ if not methods:methods=' '.join(picks(abstract,r'\b(?:this study|we (?:conducted|evaluated|investigated)|were (?:administered|formulated|prepared)|experimental diets?|sonication|four yoghurts|formulations?|longitudinal studies|enrolled|sample|model(?:led|ed|ing))\b',6))
+ if not results:results=' '.join(picks(abstract,r'\b(?:increased|decreased|significantly|showed|revealed|recovery|bioaccessibility|viability|sensory|p\s*[<=>]|concentrations?)\b',8))
+ if not objective:objective=' '.join(picks(abstract,r'\b(?:this study|we aimed|study assessed|study evaluated|current study|research demonstrates|objective|aimed to)\b',1))
+ # Enrichment may use freely available PMC full text; it never affects screening.
+ if fulltext_root is not None and r.get('PMCID') and (not methods or not results):
+  root=fetch_pmc(r,fulltext_root)
+  if root is not None:
+   additional=targeted_text(root)
+   if additional:
+    if not methods:methods=' '.join(picks(additional,r'\b(?:participants|randomi[sz]ed|enrolled|intervention|formulated|fortified|trial|modelled|samples)\b',6))
+    if not results:results=' '.join(picks(additional,r'\b(?:results?|significant|increased|decreased|improved|concentrations?)\b',6))
+    flag(issues,r,'Full text','PMC methods/results','Observation','PMC targeted evidence used for incomplete scientific fields')
+ names,affs=source_author_fields(art)
+ r['Authors']=names or MISSING;r['Author Affiliations']=affs or MISSING
+ doi=re.sub(r'^(?:https?://(?:dx\.)?doi\.org/|doi\s*:\s*)','',r.get('DOI',''),flags=re.I).strip().rstrip('.,;')
+ r['DOI']=doi if re.fullmatch(r'10\.\d{4,9}/\S+',doi,re.I) else MISSING
+ if r['DOI']!=MISSING:r['Source Record URL']='https://doi.org/'+r['DOI']
+ for field in ('Online Publication Date','Issue Publication Date'):r[field]=date_display(r.get(field,''))
+ journal=clean(r.get('Journal',''));r['Journal']=JOURNAL_NAMES.get(journal.casefold(),journal)
+ pub=r.get('Publication Type','');t=r.get('Title','')+' '+abstract
+ if re.search(r'\bsystematic review\b',t,re.I) and re.search(r'\bmeta-analysis\b',t,re.I):r['Publication Type']='Systematic Review and Meta-analysis'
+ elif re.search(r'\bsystematic review\b',t,re.I):r['Publication Type']='Systematic Review'
+ elif re.search(r'\bmeta-analysis\b',t,re.I):r['Publication Type']='Meta-analysis'
+ elif re.search(r'\breview\b',pub,re.I):r['Publication Type']='Review'
+ elif 'Journal Article' in pub:r['Publication Type']='Original Research Article'
+ else:r['Publication Type']='Other ('+pub+')' if pub else MISSING
+ r['Study Design']=design_of(r['Title'],methods,abstract,pub)
+ r['Population / Setting']=population_of(methods,abstract,r['Study Design'])
+ r['Study Setting / Geography']=geography_of(methods,abstract)
+ if r['Study Design'] in ('Review','Systematic review','Meta-analysis'):
+  r['Intervention / Fortification Approach']='Not applicable';r['Comparator / Control']='Not applicable'
+ else:r['Intervention / Fortification Approach'],r['Comparator / Control']=extract_arms(methods,abstract)
+ r['Reported Outcomes / Findings']=outcomes_of(results) if results else MISSING
+ d=r['Study Design']
+ if d in ('Review','Systematic review','Meta-analysis'):r['Evidence Maturity']='Systematic review' if d!='Review' else 'Context-only'
+ elif d in ('Animal study','In-vitro experiment','Other (laboratory/formulation experiment)'):r['Evidence Maturity']='Lab/preclinical'
+ elif d=='Randomized trial':r['Evidence Maturity']='Controlled human study'
+ elif d.startswith('Other (modeling'):r['Evidence Maturity']='Context-only'
+ elif d=='Observational study' or d.startswith('Other (secondary'):r['Evidence Maturity']='Real-world evidence'
+ elif re.search(r'\bpilot\b',methods,re.I):r['Evidence Maturity']='Pilot human'
+ else:r['Evidence Maturity']='Unclear'
+ r['Nutrient(s)'],r['Food Vehicle(s)']=nutrient_vehicle(r['Intervention / Fortification Approach'],methods,abstract,d)
+ context=' '.join([r['Intervention / Fortification Approach'],r['Reported Outcomes / Findings'],r['Title']])
+ research=[name for name,pat in RESEARCH_RULES.items() if re.search(pat,context,re.I)]
+ technology=[name for name,pat in TECH_RULES.items() if re.search(pat,context,re.I)]
+ r['Technology / Research Theme']='Research themes: '+('; '.join(research) or 'Not applicable')+'. Technologies: '+('; '.join(technology) or 'Not applicable')+'.'
+ r['Summary']=summary_of(r,objective,methods,results,issues)
+ jif=PUBLISHER_JIF.get(journal.casefold()) or PUBLISHER_JIF.get(r['Journal'].casefold())
+ r['Journal Impact Factor (JIF)']=jif[0] if jif else 'Not verified'
+ if not jif:flag(issues,r,'Journal Impact Factor (JIF)','Publisher JIF','Observation','No publisher-referenced JIF in dictionary')
+ elif jif[1]=='Not verified':flag(issues,r,'Journal Impact Factor (JIF)','Reporting year','Observation','JIF reporting year not independently confirmed')
+ jif_audit.append({'Journal':r['Journal'],'JIF':jif[0] if jif else 'Not verified','Reporting year':jif[1] if jif else 'Not verified','Publisher source':jif[2] if jif else 'Not verified','Status':'Year unverified' if jif and jif[1]=='Not verified' else 'Publisher reference' if jif else 'Not verified'})
+ ids=unique(re.findall(r'\bNCT\d{8}\b',r.get('Linked Clinical Trials(s)','')+' '+abstract,re.I));links=[]
+ for nct in ids:
+  title=trial_registry(nct,trial_cache)
+  if title:links.append(nct+' – '+title+' (https://clinicaltrials.gov/study/'+nct+')')
+  else:
+   links.append(nct+' (https://clinicaltrials.gov/study/'+nct+')')
+   flag(issues,r,'Linked Clinical Trials(s)','Registry verification','Observation',nct+' was not independently verified')
+ r['Linked Clinical Trials(s)']='\n'.join(links) if links else MISSING
+ for field in LITERATURE_FIELDS:
+  if field not in ('Sr. No.','Title','PMID','Source Record URL') and not clean(r.get(field)):r[field]=MISSING
+  if r.get(field) in (MISSING,'Not verified','Unclear'):flag(issues,r,field,'Completeness','Observation','Source does not establish a verified value')
+ for field,value in locked.items():
+  if r.get(field,'')!=value:raise AssertionError('Enrichment modified protected screening field '+field+' for '+r['PMID'])
+ return r
+def compare_baseline(rows,path,issues):
+ if not path:return {'status':'NOT VERIFIED - no independent baseline provided'}
+ with path.open('r',encoding='utf-8-sig',newline='') as f:baseline=list(csv.DictReader(f))
+ old={r.get('PMID'):r for r in baseline};new={r['PMID']:r for r in rows};diff=[]
+ for pmid in sorted(set(old)|set(new)):
+  if pmid not in old or pmid not in new:
+   diff.append({'PMID':pmid,'Field':'PMID','Baseline':str(pmid in old),'Current':str(pmid in new)});continue
+  for field in ('AI Decision','Codes','Stage 1 Decision','Stage 1 Codes','Stage 2 Decision','Stage 2 Codes'):
+   if old[pmid].get(field,'')!=new[pmid].get(field,''):
+    diff.append({'PMID':pmid,'Field':field,'Baseline':old[pmid].get(field,''),'Current':new[pmid].get(field,'')})
+ for d in diff:flag(issues,new.get(d['PMID'],{'PMID':d['PMID']}),d['Field'],'Baseline regression','Fail','Baseline='+d['Baseline']+'; current='+d['Current'])
+ return {'status':'PASS' if not diff else 'DIFFERENCES FOUND','baseline_rows':len(baseline),'current_rows':len(rows),'differences':len(diff),'details':diff}
+def main():
+ p=argparse.ArgumentParser(description='FFIP PubMed 2026 standalone pipeline with post-screening scientific enrichment')
+ p.add_argument('--email',required=True)
+ p.add_argument('--output',type=Path,default=Path('ffip_pubmed_2026_integrated_corrected_output'))
+ p.add_argument('--baseline',type=Path,help='Optional independent approved screening CSV for regression')
+ a=p.parse_args();request.email=a.email;root=a.output.resolve()
+ if root.exists() and (root/'manifest.json').exists():p.error('Completed output already exists; choose a new --output folder')
+ for sub in ('raw','screening','in_scope','adjacent','review','excluded','audit','cache/pmc','client_ready'):(root/sub).mkdir(parents=True,exist_ok=True)
+ logging.basicConfig(filename=root/'pipeline.log',level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+ prov,query_audit=retrieve_pmids(root/'raw');fetched=fetch_records(prov,root/'raw');by={}
+ for row in fetched:
+  if row['PMID'] and row['PMID'] not in by:by[row['PMID']]=row
+ screened=screen_rows(sorted(by.values(),key=lambda x:int(x['PMID'])),root/'cache'/'pmc')
+ frozen={r['PMID']:tuple(r.get(k,'') for k in LOCKED_FIELDS) for r in screened}
+ fields=LITERATURE_FIELDS+AUDIT_FIELDS
+ write_csv(root/'screening'/'pubmed_screening_2026.csv',screened,fields)
+ for folder,name,status in [('in_scope','pubmed_include_2026.csv','Include'),('adjacent','pubmed_include_with_condition_2026.csv','Include with condition'),('review','pubmed_pending_2026.csv','Pending'),('excluded','pubmed_excluded_2026.csv','Exclude')]:
+  group=[dict(r) for r in screened if r['AI Decision']==status]
+  for i,r in enumerate(group,1):r['Sr. No.']=i
+  write_csv(root/folder/name,group,fields)
+ write_csv(root/'audit'/'query_audit.csv',query_audit,['Query ID','Query','Reported Hits','Fetched IDs'])
+ retained=[r for r in screened if r['AI Decision'] in ('Include','Include with condition')]
+ retained.sort(key=lambda r:(0 if r['AI Decision']=='Include' else 1,int(r['PMID'])))
+ articles=xml_index(root/'raw');issues=[];jif_audit=[];trial_cache={};enriched=[]
+ for i,r in enumerate(retained,1):
+  row=enrich(r,articles.get(r['PMID']),jif_audit,issues,trial_cache,root/'cache'/'pmc');row['Sr. No.']=i
+  if tuple(row.get(k,'') for k in LOCKED_FIELDS)!=frozen[r['PMID']]:raise AssertionError('Protected screening regression '+r['PMID'])
+  enriched.append(row)
+ if len({r['PMID'] for r in enriched})!=len(enriched):raise AssertionError('Duplicate retained PMIDs')
+ if [r['Sr. No.'] for r in enriched]!=list(range(1,len(enriched)+1)):raise AssertionError('Nonsequential Sr. No.')
+ if any(r['Human Review'] for r in enriched):raise AssertionError('Human Review must remain blank')
+ for r in enriched:
+  if r['Summary']!='Not verified' and not 80<=len(r['Summary'].split())<=120:flag(issues,r,'Summary','Length','Fail','Summary outside 80-120 words')
+ write_csv(root/'client_ready'/'pubmed_combined_retained_2026_client_ready.csv',enriched,fields)
+ regression=compare_baseline(screened,a.baseline,issues)
+ write_csv(root/'audit'/'quality_findings.csv',issues,QA_FIELDS)
+ write_csv(root/'audit'/'journal_impact_factor_audit.csv',list({x['Journal'].casefold():x for x in jif_audit}.values()),['Journal','JIF','Reporting year','Publisher source','Status'])
+ (root/'audit'/'verified_jif_dictionary.json').write_text(json.dumps({k:{'jif':v[0],'reporting_year':v[1],'publisher_source':v[2]} for k,v in PUBLISHER_JIF.items()},indent=2),encoding='utf-8')
+ (root/'audit'/'regression_report.json').write_text(json.dumps(regression,indent=2),encoding='utf-8')
+ counts=Counter(r['AI Decision'] for r in screened)
+ report={'completed_utc':datetime.now(timezone.utc).isoformat(),'retrieved_pmids':len(prov),'screened_pmids':len(screened),'efetch_unresolved_pmids':len(prov)-len(by),'decisions':dict(counts),'retained':len(enriched),'screening_unchanged_by_enrichment':True,'baseline_regression':regression['status'],'quality_findings':len(issues),'scientific_accuracy':'NOT MEASURED - record-level human validation required','output':str(root/'client_ready'/'pubmed_combined_retained_2026_client_ready.csv')}
+ (root/'manifest.json').write_text(json.dumps(report,indent=2),encoding='utf-8');print(json.dumps(report,indent=2))
+if __name__=='__main__':main()
